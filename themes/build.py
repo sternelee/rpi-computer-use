@@ -4,7 +4,8 @@
 Source: trycua/cua commit 11c4647128a99b2879f31a3f4eedc6b08d52c079,
 libs/cua-driver/rust/crates/cursor-overlay/assets/cua.default.lottie (MIT).
 The semantic animations are retained; the pointer silhouette, scale, and color
-are Octet-specific. Cua's bounded v2 compiler validates every output.
+follow the rounded-arrow design inspired by Octet. Cua's bounded v2 compiler
+validates every output.
 """
 
 from __future__ import annotations
@@ -84,7 +85,7 @@ def recolor_and_resize(animation: dict, color: str) -> None:
             if paint and not paint["a"] and all(abs(paint["k"][i] - CUA_BLUE[i]) < 0.00001 for i in range(3)):
                 paint["k"] = [*accent, 1]
             # Replace the stock pointer silhouette with a rounded, rightward
-            # Octet-inspired pointer. The action marks and white outline remain.
+            # pointer inspired by Octet. The action marks and white outline remain.
             geometry = shape.get("ks", {}).get("k", {})
             if shape.get("nm") == "Cursor" and isinstance(geometry, dict) and "v" in geometry:
                 geometry["v"] = [[31, 28], [100, 56], [107, 63], [101, 71], [82, 79],

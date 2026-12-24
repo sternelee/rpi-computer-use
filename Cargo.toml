@@ -1,6 +1,6 @@
 [package]
 name = "rpi-computer-use"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 rust-version = "1.88"
 license = "MIT"
@@ -10,6 +10,16 @@ description = "Native desktop control for rpi via a locally provisioned Cua Driv
 readme = "README.md"
 keywords = ["rpi", "computer-use", "desktop", "automation", "accessibility"]
 categories = ["development-tools"]
+
+[package.metadata.rpi.prebuilt]
+supported-targets = [
+    "x86_64-pc-windows-msvc",
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+]
 
 [lib]
 crate-type = ["cdylib", "rlib"]

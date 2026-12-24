@@ -2,18 +2,52 @@
 
 use serde_json::{json, Value};
 use std::{
-    io::{BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Write},
     path::{Path, PathBuf},
     process::{Child, ChildStdin, ChildStdout, Command, Stdio},
+    sync::atomic::AtomicBool,
     sync::mpsc,
     thread,
     time::{Duration, Instant},
 };
 
-const MAX_MESSAGE_BYTES: usize = 96 * 1024 * 1024;
+const MAX_MESSAGE_BYTES: usize = 32 * 1024 * 1024;
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const CALL_TIMEOUT: Duration = Duration::from_secs(120);
+const POLL_SLICE: Duration = Duration::from_millis(50);
 const PROTOCOL_VERSION: &str = "2025-06-18";
+
+enum BoundedLine {
+    Eof,
+    Line(Vec<u8>),
+    TooLarge,
+}
+
+fn read_line_bounded<R: BufRead>(reader: &mut R, limit: usize) -> io::Result<BoundedLine> {
+    let mut line = Vec::new();
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(if line.is_empty() {
+                BoundedLine::Eof
+            } else {
+                BoundedLine::Line(line)
+            });
+        }
+        let (used, complete) = match available.iter().position(|byte| *byte == b'\n') {
+            Some(index) => (index + 1, true),
+            None => (available.len(), false),
+        };
+        if line.len().saturating_add(used) > limit {
+            return Ok(BoundedLine::TooLarge);
+        }
+        line.extend_from_slice(&available[..used]);
+        reader.consume(used);
+        if complete {
+            return Ok(BoundedLine::Line(line));
+        }
+    }
+}
 
 pub struct DriverClient {
     binary: PathBuf,
@@ -24,6 +58,8 @@ pub struct DriverClient {
     rx: Option<mpsc::Receiver<Result<Value, String>>>,
     stderr_tail: std::sync::Arc<std::sync::Mutex<String>>,
     next_id: u64,
+    reader_thread: Option<thread::JoinHandle<()>>,
+    stderr_thread: Option<thread::JoinHandle<()>>,
 }
 
 impl DriverClient {
@@ -37,6 +73,8 @@ impl DriverClient {
             rx: None,
             stderr_tail: std::sync::Arc::new(std::sync::Mutex::new(String::new())),
             next_id: 0,
+            reader_thread: None,
+            stderr_thread: None,
         }
     }
 
@@ -64,7 +102,13 @@ impl DriverClient {
         }
     }
 
-    pub fn ensure_started(&mut self) -> Result<(), String> {
+    pub fn ensure_started_with_cancel(
+        &mut self,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<(), String> {
+        if crate::is_stop_requested(cancel) {
+            return Err("cancelled".into());
+        }
         if self.is_alive() {
             return Ok(());
         }
@@ -97,9 +141,29 @@ impl DriverClient {
             .spawn()
             .map_err(|e| format!("failed to spawn cua-driver: {e}"))?;
         let tree = rpi_plugin_sdk::process::ProcessTree::attach(&child).ok();
-        let stdin = child.stdin.take().ok_or("missing driver stdin")?;
-        let stdout: ChildStdout = child.stdout.take().ok_or("missing driver stdout")?;
-        if let Some(mut stderr) = child.stderr.take() {
+        let stdin = match child.stdin.take() {
+            Some(stdin) => stdin,
+            None => {
+                if let Some(tree) = &tree {
+                    tree.kill();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("missing driver stdin".into());
+            }
+        };
+        let stdout: ChildStdout = match child.stdout.take() {
+            Some(stdout) => stdout,
+            None => {
+                if let Some(tree) = &tree {
+                    tree.kill();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("missing driver stdout".into());
+            }
+        };
+        let stderr_thread = child.stderr.take().and_then(|mut stderr| {
             let tail = std::sync::Arc::clone(&self.stderr_tail);
             if let Ok(mut buf) = tail.lock() {
                 buf.clear();
@@ -123,30 +187,32 @@ impl DriverClient {
                         }
                     }
                 })
-                .ok();
-        }
+                .ok()
+        });
         let (tx, rx) = mpsc::channel();
-        thread::Builder::new()
+        let reader_thread = match thread::Builder::new()
             .name("rpi-cua-mcp-reader".into())
             .spawn(move || {
                 let mut reader = BufReader::new(stdout);
                 loop {
-                    let mut line = Vec::new();
-                    let read = match reader.read_until(b'\n', &mut line) {
-                        Ok(n) => n,
+                    let line = match read_line_bounded(&mut reader, MAX_MESSAGE_BYTES) {
+                        Ok(BoundedLine::Eof) => {
+                            let _ = tx.send(Err("cua-driver closed stdout (EOF)".into()));
+                            break;
+                        }
+                        Ok(BoundedLine::TooLarge) => {
+                            let _ = tx.send(Err(format!(
+                                "cua-driver response exceeds {} MiB limit",
+                                MAX_MESSAGE_BYTES / (1024 * 1024)
+                            )));
+                            break;
+                        }
+                        Ok(BoundedLine::Line(line)) => line,
                         Err(e) => {
                             let _ = tx.send(Err(format!("driver stdout read failed: {e}")));
                             break;
                         }
                     };
-                    if read == 0 {
-                        let _ = tx.send(Err("cua-driver closed stdout (EOF)".into()));
-                        break;
-                    }
-                    if line.len() > MAX_MESSAGE_BYTES {
-                        let _ = tx.send(Err("cua-driver response exceeds 96 MiB limit".into()));
-                        break;
-                    }
                     let trimmed = match std::str::from_utf8(&line) {
                         Ok(s) => s.trim(),
                         Err(_) => continue,
@@ -160,16 +226,30 @@ impl DriverClient {
                         break;
                     }
                 }
-            })
-            .map_err(|e| format!("failed to spawn driver reader thread: {e}"))?;
+            }) {
+            Ok(handle) => handle,
+            Err(e) => {
+                if let Some(tree) = &tree {
+                    tree.kill();
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(handle) = stderr_thread {
+                    let _ = handle.join();
+                }
+                return Err(format!("failed to spawn driver reader thread: {e}"));
+            }
+        };
 
         self.child = Some(child);
         self.tree = tree;
         self.stdin = Some(stdin);
         self.rx = Some(rx);
+        self.reader_thread = Some(reader_thread);
+        self.stderr_thread = stderr_thread;
         self.next_id = 0;
 
-        let init = self.request(
+        let init = self.request_with_cancel(
             "initialize",
             json!({
                 "protocolVersion": PROTOCOL_VERSION,
@@ -177,12 +257,16 @@ impl DriverClient {
                 "clientInfo": {"name": "rpi-computer-use", "version": env!("CARGO_PKG_VERSION")}
             }),
             STARTUP_TIMEOUT,
+            cancel,
         );
         match init {
-            Ok(_) => {
-                self.notify("notifications/initialized", json!({}))?;
-                Ok(())
-            }
+            Ok(_) => match self.notify("notifications/initialized", json!({})) {
+                Ok(()) => Ok(()),
+                Err(e) => {
+                    self.shutdown();
+                    Err(e)
+                }
+            },
             Err(e) => {
                 self.shutdown();
                 Err(e)
@@ -206,26 +290,38 @@ impl DriverClient {
         self.write_message(&json!({"jsonrpc":"2.0","method":method,"params":params}))
     }
 
-    pub fn request(
+    pub fn request_with_cancel(
         &mut self,
         method: &str,
         params: Value,
         timeout: Duration,
+        cancel: Option<&AtomicBool>,
     ) -> Result<Value, String> {
+        if crate::is_stop_requested(cancel) {
+            return Err("cancelled".into());
+        }
         self.next_id += 1;
         let id = self.next_id;
         self.write_message(&json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
-        let rx = self.rx.as_ref().ok_or("driver reader unavailable")?;
         let deadline = Instant::now() + timeout;
         loop {
+            if crate::is_stop_requested(cancel) {
+                self.shutdown();
+                return Err(format!("cua-driver {method} cancelled"));
+            }
             let remaining = deadline.saturating_duration_since(Instant::now());
             if remaining.is_zero() {
+                self.shutdown();
                 return Err(format!(
                     "cua-driver {method} timed out after {}s",
                     timeout.as_secs()
                 ));
             }
-            match rx.recv_timeout(remaining) {
+            let received = {
+                let rx = self.rx.as_ref().ok_or("driver reader unavailable")?;
+                rx.recv_timeout(remaining.min(POLL_SLICE))
+            };
+            match received {
                 Ok(Ok(message)) => {
                     if message.get("id").and_then(Value::as_u64) != Some(id) {
                         continue; // notification or unrelated response
@@ -235,12 +331,11 @@ impl DriverClient {
                     }
                     return Ok(message.get("result").cloned().unwrap_or(Value::Null));
                 }
-                Ok(Err(e)) => return Err(e),
-                Err(mpsc::RecvTimeoutError::Timeout) => {
-                    // Kill the child so a timed-out click/type cannot fire later.
+                Ok(Err(e)) => {
                     self.shutdown();
-                    return Err(format!("cua-driver {method} timed out"));
+                    return Err(e);
                 }
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
                 Err(mpsc::RecvTimeoutError::Disconnected) => {
                     let detail = self.failure_detail("cua-driver reader disconnected");
                     self.shutdown();
@@ -250,12 +345,21 @@ impl DriverClient {
         }
     }
 
-    pub fn call_tool(&mut self, operation: &str, arguments: Value) -> Result<Value, String> {
-        self.ensure_started()?;
-        let result = self.request(
+    pub fn call_tool_with_cancel(
+        &mut self,
+        operation: &str,
+        arguments: Value,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Value, String> {
+        if let Err(e) = self.ensure_started_with_cancel(cancel) {
+            self.shutdown();
+            return Err(e);
+        }
+        let result = self.request_with_cancel(
             "tools/call",
             json!({"name":operation,"arguments":arguments}),
             CALL_TIMEOUT,
+            cancel,
         );
         if result.is_err() && !self.is_alive() {
             self.shutdown();
@@ -264,6 +368,7 @@ impl DriverClient {
     }
 
     pub fn shutdown(&mut self) {
+        self.stdin = None;
         if let Some(tree) = self.tree.take() {
             tree.kill();
         }
@@ -271,14 +376,78 @@ impl DriverClient {
             let _ = child.kill();
             let _ = child.wait();
         }
-        self.stdin = None;
         self.rx = None;
+        if let Some(handle) = self.reader_thread.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.stderr_thread.take() {
+            let _ = handle.join();
+        }
     }
 }
 
 impl Drop for DriverClient {
     fn drop(&mut self) {
         self.shutdown();
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn shutdown_kills_driver_and_joins_threads() {
+        let _guard = crate::test_lock();
+        let root =
+            std::env::temp_dir().join(format!("rpi-computer-use-mcp-test-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).expect("create test dir");
+        let pidfile = root.join("driver.pid");
+        let script = root.join("cua-driver");
+        let body = r#"#!/bin/sh
+printf '%s\n' "$$" > '__PIDFILE__'
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":1,"result":{}}\n'
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}\n' "$id"
+      ;;
+  esac
+done
+"#
+        .replace("__PIDFILE__", &pidfile.display().to_string());
+        fs::write(&script, body).expect("write fake driver");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).expect("chmod fake driver");
+
+        let mut client = DriverClient::new(script, false);
+        client
+            .ensure_started_with_cancel(None)
+            .expect("start fake driver");
+        let result = client
+            .call_tool_with_cancel("list_apps", json!({}), None)
+            .expect("call fake driver");
+        assert!(result["content"].is_array());
+        let pid = fs::read_to_string(&pidfile)
+            .expect("read driver pid")
+            .trim()
+            .to_owned();
+        assert!(!pid.is_empty());
+
+        client.shutdown();
+        let alive = std::process::Command::new("kill")
+            .args(["-0", &pid])
+            .stderr(Stdio::null())
+            .status()
+            .expect("check driver process")
+            .success();
+        assert!(!alive, "driver process {pid} remained alive after shutdown");
+        let _ = fs::remove_dir_all(&root);
     }
 }
 

@@ -17,10 +17,13 @@ web app is sufficient).
 ## Setup and readiness
 
 1. Call `computer_use_status` first. If `driverInstalled` is `false`, call
-   `computer_use_setup` once. Setup provisions an isolated Python venv under
-   `~/.rpi/computer-use/venv` with `cua-driver>=0.30.2`, installs the bundled
-   cursor themes, and (by default on macOS) downloads and verifies Cua's signed
-   `CuaDriver.app` into `~/.rpi/computer-use/desktop/`.
+   `computer_use_setup` once. Setup runs in a background worker and provisions
+   an isolated Python venv under `~/.rpi/computer-use/venv` with pinned
+   `cua-driver==0.30.4`, installs the embedded cursor themes, and (by default
+   on macOS) downloads and verifies Cua's signed `CuaDriver.app` into
+   `~/.rpi/computer-use/desktop/`. You can cancel the in-flight tool call to
+   stop provisioning; `/computer-use setup` reports completion via a UI
+   notification.
 2. The extension never grants macOS Accessibility or Screen Recording
    permissions. If calls fail with permission errors, tell the user which app
    needs the grant (System Settings > Privacy & Security) and to restart `rpi`.
@@ -28,12 +31,14 @@ web app is sufficient).
 ## Observe before acting
 
 - Call `computer_use_windows` (`on_screen_only: true`) to find the target
-  `window_id`, then `computer_use_window_state` (`include_screenshot: true`) or
-  `computer_use_desktop_state` to read the current UI.
+  `pid` and `window_id`, then `computer_use_window_state` (`pid`, `window_id`,
+  `include_screenshot: true`) or `computer_use_desktop_state` to read the
+  current UI.
 - Never guess coordinates from memory. Re-observe after navigation, scrolling,
-  modal dialogs, or failed actions.
-- Use `computer_use_invoke_menu` for exact accessible menu paths when possible;
-  ambiguous menu items fail closed.
+  modal dialogs, or failed actions. Target actions with `x`/`y` screenshot
+  coordinates, `element_token`, or `element_index` + `snapshot_id`.
+- Use `computer_use_invoke_menu` with `pid`, `window_id`, and `path` for exact
+  accessible menu paths when possible; ambiguous menu items fail closed.
 
 ## Safety boundaries
 

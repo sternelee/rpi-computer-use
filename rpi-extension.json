@@ -1,0 +1,8 @@
+{
+  "name": "rpi-computer-use",
+  "description": "为 rpi 提供本地 Cua Driver 桌面控制工具和 /computer-use 命令。",
+  "descriptionEn": "Native desktop control for rpi via a locally provisioned Cua Driver over bounded stdio MCP.",
+  "version": "0.1.1",
+  "type": "extension",
+  "license": "MIT"
+}
